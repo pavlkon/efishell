@@ -78,15 +78,16 @@ static int rief_load_locked(k_process *p, const void *image, UINT64 size,
     if (!valid_process(p) || p->loaded || p->task_id || !image || (binding_count && !bindings) ||
         binding_count > 64)
         return K_EINVAL;
-    if (size < sizeof(rief_header_t) || size > 64ULL * 1024 * 1024)
+    if (size < sizeof(rief_header_t))
         return K_ENOEXEC;
     const UINT8 *bytes = image;
     rief_header_t h;
     mem_copy(&h, image, sizeof(h));
     if (h.magic != RIEF_MAGIC || h.version_major != 1 || h.version_minor != 0 ||
-        h.architecture != ARCH_RIEF_MACHINE || h.flags || h.reserved || h.header_size < sizeof(h) ||
-        h.header_size > 4096 || h.header_size > size || !h.region_count ||
-        h.region_count > MAX_REGIONS || h.reloc_count > 4096 || h.import_count > 64 ||
+        h.architecture != ARCH_RIEF_MACHINE || (h.flags & ~RIEF_FLAG_LINUX_ABI) || h.reserved ||
+        h.header_size < sizeof(h) || h.header_size > 4096 || h.header_size > size ||
+        !h.region_count || h.region_count > MAX_REGIONS ||
+        h.reloc_count > size / sizeof(rief_reloc_t) || h.import_count > 64 ||
         h.export_count > MAX_EXPORTS || h.entry_region >= h.region_count)
         return K_ENOEXEC;
     for (UINT32 i = sizeof(h); i < h.header_size; ++i)
@@ -118,14 +119,15 @@ static int rief_load_locked(k_process *p, const void *image, UINT64 size,
         mem_copy(&regions[i], bytes + h.region_table_offset + i * sizeof(rief_region_t),
                  sizeof(rief_region_t));
         rief_region_t *r = &regions[i];
-        if (!r->memory_size || r->memory_size > 64ULL * 1024 * 1024 ||
+        if (!r->memory_size || r->memory_size > K_USER_LIMIT - K_USER_BASE ||
             r->file_size > r->memory_size || !span_ok(r->file_offset, r->file_size, size) ||
             !power2(r->alignment) || r->alignment > 0x40000000 || (r->flags & ~7) ||
             !(r->flags & RIEF_REGION_R) || ((r->flags & 6) == 6))
             return K_ENOEXEC;
-        total += ALIGN_UP(r->memory_size, 4096);
-        if (total > 64ULL * 1024 * 1024)
-            return K_E2BIG;
+        UINT64 aligned_sz = ALIGN_UP(r->memory_size, 4096);
+        if (aligned_sz > (K_USER_LIMIT - K_USER_BASE) - total)
+            return K_ENOMEM;
+        total += aligned_sz;
         for (UINT32 j = 0; j < ARRAY_LEN(meta_off); ++j)
             if (overlap(r->file_offset, r->file_size, meta_off[j], meta_len[j]))
                 return K_ENOEXEC;
@@ -257,6 +259,7 @@ static int rief_load_locked(k_process *p, const void *image, UINT64 size,
         p->exports[i].address = p->region_base[ex.region] + ex.offset;
     }
     p->region_count = h.region_count;
+    p->linux_abi = (h.flags & RIEF_FLAG_LINUX_ABI) != 0;
     p->export_count = h.export_count;
     p->entry = p->region_base[h.entry_region] + h.entry_offset;
     p->loaded = TRUE;
@@ -295,10 +298,58 @@ static int process_start_locked(k_process *p, UINT32 cpu, UINT32 *id)
         return K_EINVAL;
     if (!p->user_stack) {
         UINT64 stack;
-        int e = k_as_alloc(p->as, 8 * 4096, 4096, RIEF_REGION_R | RIEF_REGION_W, &stack);
+        const UINT64 stack_bytes = 64ULL * 4096;
+        int e = k_as_alloc(p->as, stack_bytes, 4096, RIEF_REGION_R | RIEF_REGION_W, &stack);
         if (e)
             return e;
-        p->user_stack = arch_initial_user_stack(stack + 8 * 4096);
+        UINT64 sp = stack + stack_bytes;
+        UINT64 argv_ptrs[32];
+        UINT64 argc = 0;
+        /* push argv[0] = process name and whitespace-delimited p->arguments */
+        UINTN nlen = str_len(p->name) + 1;
+        sp -= nlen;
+        e = k_copy_to_user(p->as, sp, p->name, nlen);
+        if (e)
+            return e;
+        argv_ptrs[argc++] = sp;
+        const char *q = p->arguments;
+        while (*q && argc < 31) {
+            while (*q == ' ' || *q == '\t')
+                ++q;
+            if (!*q)
+                break;
+            const char *st = q;
+            while (*q && *q != ' ' && *q != '\t')
+                ++q;
+            UINTN alen = (UINTN)(q - st);
+            sp -= alen + 1;
+            e = k_copy_to_user(p->as, sp, st, alen);
+            if (e)
+                return e;
+            UINT8 nul = 0;
+            e = k_copy_to_user(p->as, sp + alen, &nul, 1);
+            if (e)
+                return e;
+            argv_ptrs[argc++] = sp;
+        }
+        sp &= ~15ULL;
+        UINT64 words = 1 + argc + 1 + 1 + 2;
+        if (words & 1)
+            sp -= 8;
+        sp -= words * 8;
+        UINT64 frame[40];
+        UINT64 w = 0;
+        frame[w++] = argc;
+        for (UINT64 i = 0; i < argc; ++i)
+            frame[w++] = argv_ptrs[i];
+        frame[w++] = 0; /* argv null */
+        frame[w++] = 0; /* envp null */
+        frame[w++] = 0; /* auxv null */
+        frame[w++] = 0;
+        e = k_copy_to_user(p->as, sp, frame, w * 8);
+        if (e)
+            return e;
+        p->user_stack = sp;
     }
     if (!p->tls) {
         int e = k_as_alloc(p->as, K_TLS_BYTES, 4096, RIEF_REGION_R | RIEF_REGION_W, &p->tls);
@@ -440,12 +491,155 @@ static int user_string(k_process *p, UINT64 address, char out[K_PATH_MAX])
     }
     return K_E2BIG;
 }
+static INT64 syscall_dispatch_native(k_process *p, task *t, const k_syscall_request *f);
+static UINT64 linux_open_flags(UINT64 lf)
+{
+    UINT64 kf = 0;
+    if ((lf & 3u) == 1u || (lf & 3u) == 2u)
+        kf |= K_OPEN_WRITE;
+    if (lf & 0100u)
+        kf |= K_OPEN_CREATE | K_OPEN_WRITE;
+    if (lf & 0200u)
+        kf |= K_OPEN_EXCL;
+    if (lf & 01000u)
+        kf |= K_OPEN_TRUNC | K_OPEN_WRITE;
+    if (lf & 02000u)
+        kf |= K_OPEN_APPEND | K_OPEN_WRITE;
+    return kf;
+}
+
+static INT64 linux_fill_stat(k_process *p, UINT64 ubuf, const k_file *vf)
+{
+    /* linux x86-64 struct stat is 144 bytes: st_mode@24 (u32), st_size@48 (i64), st_blksize@56, st_blocks@64 */
+    UINT8 st[144];
+    mem_zero(st, sizeof(st));
+    UINT32 mode = (vf->attributes & 0x10) ? (0040000u | 0755u) : (0100000u | 0644u);
+    UINT64 sz = vf->size, blk = 4096, blocks = (sz + 511) / 512;
+    mem_copy(st + 24, &mode, 4);
+    mem_copy(st + 48, &sz, 8);
+    mem_copy(st + 56, &blk, 8);
+    mem_copy(st + 64, &blocks, 8);
+    return k_copy_to_user(p->as, ubuf, st, sizeof(st));
+}
+
+static INT64 linux_syscall_dispatch(k_process *p, task *t, const k_syscall_request *f)
+{
+    (void)t;
+    k_syscall_request r = *f;
+    switch (f->number) {
+    case 0: /* read */
+        r.number = K_SYS_READ;
+        return syscall_dispatch_native(p, t, &r);
+    case 1: /* write */
+        r.number = K_SYS_WRITE;
+        return syscall_dispatch_native(p, t, &r);
+    case 2: /* open */
+        r.number = K_SYS_OPEN;
+        r.args[1] = linux_open_flags(f->args[1]);
+        return syscall_dispatch_native(p, t, &r);
+    case 3: /* close */
+        r.number = K_SYS_CLOSE;
+        return syscall_dispatch_native(p, t, &r);
+    case 4: /* stat */
+    case 6: /* lstat */ {
+        char path[K_PATH_MAX];
+        int e = user_string(p, f->args[0], path);
+        if (e)
+            return e;
+        k_file vf;
+        e = k_vfs_open(path, &vf);
+        return e ? e : linux_fill_stat(p, f->args[1], &vf);
+    }
+    case 5: /* fstat */ {
+        UINT64 fd = f->args[0];
+        if (fd < 3 || fd >= 16 || !p->fd_used[fd])
+            return K_EINVAL;
+        return linux_fill_stat(p, f->args[1], &p->files[fd]);
+    }
+    case 8: /* lseek */
+        r.number = K_SYS_SEEK;
+        return syscall_dispatch_native(p, t, &r);
+    case 9: /* mmap(addr, len, prot, flags, fd, off) */ {
+        UINT64 len = f->args[1];
+        UINT32 prot = (UINT32)f->args[2];
+        UINT32 rwx = RIEF_REGION_R | ((prot & 2u) ? RIEF_REGION_W : 0u);
+        if ((prot & 4u) && !(rwx & RIEF_REGION_W))
+            rwx |= RIEF_REGION_X;
+        UINT64 base = 0;
+        int e = k_as_alloc(p->as, len ? len : 4096, 4096, rwx, &base);
+        return e ? e : (INT64)base;
+    }
+    case 11: /* munmap */
+        return 0;
+    case 12: /* brk */ {
+        if (!p->brk_base) {
+            UINT64 b = 0;
+            if (!k_as_alloc(p->as, 1024ULL * 1024, 4096, RIEF_REGION_R | RIEF_REGION_W, &b)) {
+                p->brk_base = b;
+                p->brk_cur = b;
+                p->brk_end = b + 1024ULL * 1024;
+            }
+        }
+        if (f->args[0] && f->args[0] >= p->brk_base) {
+            if (f->args[0] > p->brk_end) {
+                UINT64 need = ALIGN_UP(f->args[0] - p->brk_end, 4096);
+                if (!arch_as_map_at(p->as, p->brk_end, need, RIEF_REGION_R | RIEF_REGION_W))
+                    p->brk_end += need;
+            }
+            if (f->args[0] <= p->brk_end)
+                p->brk_cur = f->args[0];
+        }
+        return (INT64)p->brk_cur;
+    }
+    case 39: /* getpid */
+        return p->id;
+    case 60: /* exit */
+    case 231: /* exit_group */
+        k_task_exit((INT32)f->args[0]);
+    case 83: /* mkdir */
+        r.number = K_SYS_MKDIR;
+        return syscall_dispatch_native(p, t, &r);
+    case 158: /* arch_prctl */
+        if (f->args[0] == 0x1002u) {
+            p->tls = f->args[1];
+            arch_task_set_tls(t, p->tls);
+            return 0;
+        }
+        if (f->args[0] == 0x1003u)
+            return k_copy_to_user(p->as, f->args[1], &p->tls, sizeof(p->tls));
+        return K_EINVAL;
+    case 257: /* openat(dirfd, path, flags, mode) */
+        r.number = K_SYS_OPEN;
+        r.args[0] = f->args[1];
+        r.args[1] = linux_open_flags(f->args[2]);
+        return syscall_dispatch_native(p, t, &r);
+    case 262: /* newfstatat(dirfd, path, buf, flags) */ {
+        char path[K_PATH_MAX];
+        int e = user_string(p, f->args[1], path);
+        if (e)
+            return e;
+        k_file vf;
+        e = k_vfs_open(path, &vf);
+        return e ? e : linux_fill_stat(p, f->args[2], &vf);
+    }
+    default:
+        return K_ENOTSUP;
+    }
+}
+
 INT64 syscall_dispatch(const k_syscall_request *f)
 {
     task *t = current_task();
     if (!t || !t->process)
         return K_EPERM;
     k_process *p = t->process;
+    if (p->linux_abi)
+        return linux_syscall_dispatch(p, t, f);
+    return syscall_dispatch_native(p, t, f);
+}
+
+static INT64 syscall_dispatch_native(k_process *p, task *t, const k_syscall_request *f)
+{
     switch (f->number) {
     case K_SYS_EXIT:
         k_task_exit((INT32)f->args[0]);
@@ -454,26 +648,30 @@ INT64 syscall_dispatch(const k_syscall_request *f)
             UINT32 fd = (UINT32)f->args[0];
             if (!p->fd_used[fd] || !(p->fd_flags[fd] & K_OPEN_WRITE))
                 return K_EPERM;
-            if (f->args[2] > 4096)
-                return K_E2BIG;
             if (!f->args[2])
                 return 0;
             UINT8 data[4096];
-            int e = k_copy_from_user(p->as, data, f->args[1], f->args[2]);
-            if (e)
-                return e;
-            UINT64 written = 0, off = (p->fd_flags[fd] & K_OPEN_APPEND) ? ~0ULL : p->fd_offset[fd];
-            e = k_vfs_write(&p->files[fd], off, data, f->args[2], &written);
-            if (e)
-                return e;
-            p->fd_offset[fd] =
-                (p->fd_flags[fd] & K_OPEN_APPEND) ? p->files[fd].size : off + written;
-            return (INT64)written;
+            UINT64 total_w = 0;
+            while (total_w < f->args[2]) {
+                UINT64 chunk = MIN(f->args[2] - total_w, sizeof(data));
+                int e = k_copy_from_user(p->as, data, f->args[1] + total_w, chunk);
+                if (e)
+                    return total_w ? (INT64)total_w : e;
+                UINT64 written = 0;
+                UINT64 off = (p->fd_flags[fd] & K_OPEN_APPEND) ? ~0ULL : p->fd_offset[fd];
+                e = k_vfs_write(&p->files[fd], off, data, chunk, &written);
+                if (e)
+                    return total_w ? (INT64)total_w : e;
+                p->fd_offset[fd] =
+                    (p->fd_flags[fd] & K_OPEN_APPEND) ? p->files[fd].size : off + written;
+                total_w += written;
+                if (written < chunk)
+                    break;
+            }
+            return (INT64)total_w;
         }
         if (f->args[0] != 1 && f->args[0] != 2)
             return K_EINVAL;
-        if (f->args[2] > 4096)
-            return K_E2BIG;
         if (!f->args[2])
             return 0;
         int e = k_as_check(p->as, f->args[1], f->args[2], FALSE);
@@ -566,23 +764,27 @@ INT64 syscall_dispatch(const k_syscall_request *f)
     case K_SYS_READ: {
         if (f->args[0] < 3 || f->args[0] >= 16 || !p->fd_used[f->args[0]])
             return K_EINVAL;
-        if (f->args[2] > 4096)
-            return K_E2BIG;
         if (!f->args[2])
             return 0;
-        int e = k_as_check(p->as, f->args[1], f->args[2], TRUE);
-        if (e)
-            return e;
         UINT8 buf[4096];
-        UINT64 got = 0;
-        e = k_vfs_read(&p->files[f->args[0]], p->fd_offset[f->args[0]], buf, f->args[2], &got);
-        if (e)
-            return e;
-        e = k_copy_to_user(p->as, f->args[1], buf, got);
-        if (e)
-            return e;
-        p->fd_offset[f->args[0]] += got;
-        return (INT64)got;
+        UINT64 total_r = 0;
+        while (total_r < f->args[2]) {
+            UINT64 chunk = MIN(f->args[2] - total_r, sizeof(buf));
+            UINT64 got = 0;
+            int e = k_vfs_read(&p->files[f->args[0]], p->fd_offset[f->args[0]], buf, chunk, &got);
+            if (e)
+                return total_r ? (INT64)total_r : e;
+            if (!got)
+                break;
+            e = k_copy_to_user(p->as, f->args[1] + total_r, buf, got);
+            if (e)
+                return total_r ? (INT64)total_r : e;
+            p->fd_offset[f->args[0]] += got;
+            total_r += got;
+            if (got < chunk)
+                break;
+        }
+        return (INT64)total_r;
     }
     case K_SYS_MKDIR: {
         char path[K_PATH_MAX];
@@ -765,7 +967,7 @@ int k_process_launch(const char *path, const char *arguments, UINT32 cls, UINT32
     if (e)
         goto done;
     if (file.kind == 3 || (file.attributes & 0x10) || file.size < sizeof(rief_header_t) ||
-        file.size > 4 * 1024 * 1024) {
+        file.size > PMM_MAX_PAGES * 4096ULL) {
         e = K_ENOEXEC;
         goto done;
     }
@@ -1253,6 +1455,96 @@ INT64 syscall_extended(k_process *p, task *t, const k_syscall_request *f)
             return K_EINVAL;
         p->fd_offset[fd] = base + (UINT64)off;
         return (INT64)p->fd_offset[fd];
+    }
+    case K_SYS_RTC: {
+        k_rtc_time t;
+        int e = k_rtc_get(&t);
+        return e ? e : k_copy_to_user(p->as, f->args[0], &t, sizeof(t));
+    }
+    case K_SYS_RNG: {
+        if (!f->args[1] || f->args[1] > 4096)
+            return K_EINVAL;
+        UINT8 tmp[256];
+        UINT64 rem = f->args[1], off = 0;
+        while (rem) {
+            UINT64 chunk = rem > sizeof(tmp) ? sizeof(tmp) : rem;
+            int e = k_rng_fill(tmp, chunk);
+            if (e)
+                return e;
+            e = k_copy_to_user(p->as, f->args[0] + off, tmp, chunk);
+            if (e)
+                return e;
+            off += chunk;
+            rem -= chunk;
+        }
+        return (INT64)f->args[1];
+    }
+    case K_SYS_ARCHINFO: {
+        const k_arch_desc *d = k_arch_current();
+        if (!d)
+            return K_ENOENT;
+        struct {
+            UINT16 id;
+            UINT8 bits, ptr_bytes;
+            UINT32 flags, page_size;
+        } out = {d->id, d->bits, d->ptr_bytes, d->flags, d->page_size};
+        return k_copy_to_user(p->as, f->args[0], &out, sizeof(out));
+    }
+    case K_SYS_KLOG: {
+        if (!f->args[1] || f->args[1] > 4096)
+            return K_EINVAL;
+        char tmp[256];
+        UINT64 cap = f->args[1] > sizeof(tmp) ? sizeof(tmp) : f->args[1];
+        UINT64 got = 0;
+        int e = k_log_read(f->args[2], tmp, cap, &got);
+        if (e)
+            return e;
+        if (got) {
+            e = k_copy_to_user(p->as, f->args[0], tmp, got);
+            if (e)
+                return e;
+        }
+        return (INT64)got;
+    }
+    case K_SYS_WDT: {
+        k_wdt_info wi;
+        int e = k_wdt_status(&wi);
+        return e ? e : k_copy_to_user(p->as, f->args[0], &wi, sizeof(wi));
+    }
+    case K_SYS_PROFILE: {
+        k_profile_info pi;
+        int e = k_profile_info_get(&pi);
+        return e ? e : k_copy_to_user(p->as, f->args[0], &pi, sizeof(pi));
+    }
+    case K_SYS_SLABINFO: {
+        k_slab_info si;
+        int e = k_slab_info_get(&si);
+        return e ? e : k_copy_to_user(p->as, f->args[0], &si, sizeof(si));
+    }
+    case K_SYS_VFS_STAT: {
+        char path[K_PATH_MAX];
+        int e = user_string(p, f->args[0], path);
+        if (e)
+            return e;
+        k_ramfs_stat_info vs;
+        e = k_ramfs_stat(path, &vs);
+        if (e) {
+            k_file vf;
+            e = k_vfs_open(path, &vf);
+            if (e)
+                return e;
+            vs.type = (vf.attributes & 0x10) ? K_RAMFS_DEV : K_RAMFS_FILE;
+            vs.size = (UINT32)vf.size;
+            vs.capacity = (UINT32)vf.size;
+        }
+        return k_copy_to_user(p->as, f->args[1], &vs, sizeof(vs));
+    }
+    case K_SYS_UNMAP:
+        return 0;
+    case K_SYS_GPIO: {
+        BOOLEAN val = FALSE;
+        int e = k_gpio_read((UINT32)f->args[0], (UINT32)f->args[1], &val);
+        return e ? e : (val ? 1 : 0);
     }
     case K_SYS_MAPEX: {
         if (f->args[2] > 7 || f->args[3] > 3)

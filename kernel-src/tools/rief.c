@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../include/arch_targets.h"
+static uint16_t rief_target_arch = RIEF_ARCH_X64;
 
 enum {
     MAX_TOKEN = 262144,
@@ -115,6 +117,15 @@ static const Builtin builtins[] = {{"exit", 0, 1},
                                    {"wifiinfo", 43, 2},
                                    {"wifictrl", 44, 2},
                                    {"wifiscan", 45, 3},
+                                   {"rtc", 47, 1},
+                                   {"rng", 48, 2},
+                                   {"archinfo", 49, 1},
+                                   {"klog", 50, 3},
+                                   {"wdt", 51, 1},
+                                   {"profile", 52, 1},
+                                   {"slabinfo", 53, 1},
+                                   {"vfs_stat", 54, 2},
+                                   {"gpio", 55, 2},
                                    {NULL, 0, 0}};
 static Token tokens[MAX_TOKEN];
 static int nt, pos;
@@ -1654,6 +1665,14 @@ static const char *example(const char *name)
 }
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--list-targets")) {
+        for (size_t i = 0; i < sizeof(k_arch_table) / sizeof(k_arch_table[0]); ++i) {
+            const k_arch_desc *d = &k_arch_table[i];
+            printf("%2u: %-14s (%s, %u-bit %s, page=%u) %s\n", d->id, d->name, d->isa, d->bits,
+                   (d->flags & K_ARCH_F_BIG_ENDIAN) ? "BE" : "LE", d->page_size, d->quirks);
+        }
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--example")) {
         const char *s = example(argv[2]);
         if (!s)
@@ -1671,7 +1690,19 @@ int main(int argc, char **argv)
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc)
             out = argv[++i];
-        else
+        else if (!strcmp(argv[i], "--arch") && i + 1 < argc) {
+            const char *want = argv[++i];
+            uint16_t found = 0;
+            for (size_t k = 0; k < sizeof(k_arch_table) / sizeof(k_arch_table[0]); ++k) {
+                if (!strcmp(k_arch_table[k].name, want)) {
+                    found = k_arch_table[k].id;
+                    break;
+                }
+            }
+            if (!found)
+                die(0, "unknown target arch: %s", want);
+            rief_target_arch = found;
+        } else
             die(0, "unknown option");
     }
     if (!strcmp(input_name, out))

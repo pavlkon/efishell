@@ -5469,6 +5469,7 @@ static void namespace_setup(void)
     const char *dirs[] = {"/system",        "/system/bin", "/users",
                           "/users/pavlkon", "/devices",    "/volumes"};
     int e = k_vfs_init();
+    k_ramfs_init();
     if (e)
         kernel_halt("VFS initialization failed");
     for (UINTN i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
@@ -5731,6 +5732,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
     if (timer_after.ticks == timer_before.ticks)
         kernel_halt("timer configured but no IRQ arrived");
     con_print("GDT/TSS/IDT, scheduler and timer initialized.\n");
+    k_serial_init();
+    k_rtc_init();
+    k_rng_init();
+    k_wdt_init();
+    k_virtio_init();
+    k_log_write(K_LOG_INF, "x64 uefi kernel ready: serial/rtc/rng/wdt/virtio online");
     e = k_display_init(display_boot_bytes, display_boot_red, display_boot_green, display_boot_blue);
     if (e)
         error_("display", e);

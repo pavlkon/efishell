@@ -5,6 +5,7 @@
 #include <efi.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "arch_targets.h"
 
 /* x86-64 UEFI kernel API. os.c supplies policy. */
 #define K_OK 0
@@ -405,7 +406,7 @@ int k_wifi_decode_beacon(const void *, UINT32, k_wifi_bss *);
  * The budget includes a 128 KiB user stack and 64 KiB TLS block.
  * FS points at TLS: self/PID/TID at 0/8/16; application TLS starts at 64. */
 #define RIEF_MAGIC 0x46454952u
-#define RIEF_ARCH_X86_64 1u
+#define RIEF_FLAG_LINUX_ABI (1u << 0)
 #define RIEF_REGION_R (1u << 0)
 #define RIEF_REGION_W (1u << 1)
 #define RIEF_REGION_X (1u << 2)
@@ -589,7 +590,17 @@ enum {
     K_SYS_WIFIINFO = 43,
     K_SYS_WIFICTRL = 44,
     K_SYS_WIFISCAN = 45,
-    K_SYS_MAPEX = 46
+    K_SYS_MAPEX = 46,
+    K_SYS_RTC = 47,
+    K_SYS_RNG = 48,
+    K_SYS_ARCHINFO = 49,
+    K_SYS_KLOG = 50,
+    K_SYS_WDT = 51,
+    K_SYS_PROFILE = 52,
+    K_SYS_SLABINFO = 53,
+    K_SYS_VFS_STAT = 54,
+    K_SYS_GPIO = 55,
+    K_SYS_UNMAP = 56
 };
 #include "kernel_features.h"
 #endif

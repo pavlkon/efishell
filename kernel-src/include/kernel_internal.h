@@ -14,7 +14,6 @@
 #define STACK_PAGES 32
 #define MAX_PROCESSES K_MAX_PROCESSES
 #define MAX_AS 72
-#define MAX_USER_PAGES 16384
 #define MAX_REGIONS 64
 #define MAX_EXPORTS 64
 #define MAIL_DEPTH 16
@@ -55,14 +54,14 @@ struct k_address_space {
     BOOLEAN used;
     arch_address_space mmu;
     UINT64 next;
-    UINT32 pages;
+    UINT64 pages;
     k_process *owner;
 };
 struct k_process {
-    BOOLEAN used, loaded;
+    BOOLEAN used, loaded, linux_abi;
     UINT32 parent, execution_class;
     UINT8 uuid[16];
-    UINT64 tls;
+    UINT64 tls, brk_base, brk_cur, brk_end;
     char arguments[K_PROCESS_ARGS_MAX];
     UINT32 id, task_id, state, fault_vector;
     INT32 exit_code;

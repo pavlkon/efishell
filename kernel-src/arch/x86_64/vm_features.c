@@ -21,7 +21,7 @@ int x86_64_as_alloc_ex(k_address_space *as, UINT64 bytes, UINT64 align, UINT32 r
 {
     if (!options)
         return x86_64_as_alloc(as, bytes, align, rwx, base);
-    if (!x86_64_as_valid(as) || !base || !bytes || bytes > MAX_USER_PAGES * 4096ULL ||
+    if (!x86_64_as_valid(as) || !base || !bytes || bytes > K_USER_LIMIT - K_USER_BASE ||
         !power2(align) || align > 0x40000000 || !(rwx & 1) || (rwx & ~7u) || (rwx & 6) == 6 ||
         (options != K_VM_LAZY && options != K_VM_HUGE))
         return K_EINVAL;
@@ -37,8 +37,7 @@ int x86_64_as_alloc_ex(k_address_space *as, UINT64 bytes, UINT64 align, UINT32 r
     bytes = ALIGN_UP(bytes, 4096);
     UINT64 f = k_spin_lock(&vm_lock), v = ALIGN_UP(as->next, align), done = 0;
     int e = 0;
-    if (bytes / 4096 > MAX_USER_PAGES - as->pages || v >= K_USER_LIMIT ||
-        bytes + 4096 > K_USER_LIMIT - v) {
+    if (v >= K_USER_LIMIT || bytes + 4096 > K_USER_LIMIT - v) {
         e = K_ENOMEM;
         goto out;
     }

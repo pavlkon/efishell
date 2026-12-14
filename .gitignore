@@ -1,9 +1,14 @@
 # Build outputs
-/build/
+build/
 *.o
 *.d
 *.efi
 *.EFI
+*.elf
+*.bin
+*.ihx
+*.rel
+*.rief
 *.img
 *.iso
 *.vdi
@@ -14,6 +19,18 @@ image/
 
 # VirtualBox state
 /vbox/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Archives, dumps, and local logs
+*.zip
+*.core
+core.*
+all.txt
+errors.txt
 
 # Local backups and scripts
 *.old.c

@@ -371,12 +371,12 @@ int x86_64_as_alloc(k_address_space *as, UINT64 bytes, UINT64 align, UINT32 rwx,
         return K_EINVAL;
     if (!platform.nx)
         return K_ENOTSUP;
-    if (bytes > MAX_USER_PAGES * 4096ULL)
-        return K_E2BIG;
+    if (bytes > K_USER_LIMIT - K_USER_BASE)
+        return K_ENOMEM;
     UINT64 n = ALIGN_UP(bytes, 4096) / 4096;
     align = align < 4096 ? 4096 : align;
     UINT64 f = k_spin_lock(&vm_lock), v = ALIGN_UP(as->next, align);
-    if (n > MAX_USER_PAGES - as->pages || v >= K_USER_LIMIT || n * 4096 + 4096 > K_USER_LIMIT - v) {
+    if (v >= K_USER_LIMIT || n * 4096 + 4096 > K_USER_LIMIT - v) {
         k_spin_unlock(&vm_lock, f);
         return K_ENOMEM;
     }
@@ -519,7 +519,7 @@ void x86_64_as_rollback(k_address_space *as, UINT64 old_next, UINT32 old_pages)
 
 int x86_64_as_map_at(k_address_space *as, UINT64 address, UINT64 bytes, UINT32 rwx)
 {
-    if (!bytes || bytes > MAX_USER_PAGES * 4096ULL || (address & 4095) || address < 0x10000 ||
+    if (!bytes || (address & 4095) || address < 0x10000 ||
         address >= K_USER_CANON_LIMIT || bytes > K_USER_CANON_LIMIT - address ||
         !(rwx & RIEF_REGION_R) || (rwx & ~7) || ((rwx & 6) == 6) || !platform.nx)
         return K_EINVAL;
@@ -530,10 +530,6 @@ int x86_64_as_map_at(k_address_space *as, UINT64 address, UINT64 bytes, UINT32 r
         return K_EPERM;
     UINT64 irq = k_spin_lock(&vm_lock);
     int e = 0;
-    if (count > MAX_USER_PAGES - as->pages) {
-        e = K_ENOMEM;
-        goto done;
-    }
     for (UINT64 i = 0; i < count; ++i)
         if (!x86_64_vmm_translate(as->mmu.root, address + i * 4096, NULL, NULL)) {
             e = K_EEXIST;

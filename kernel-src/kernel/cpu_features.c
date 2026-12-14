@@ -14,3 +14,5 @@ int k_tickless_set(BOOLEAN enabled) { return arch_tickless_set(enabled); }
 BOOLEAN k_tickless_enabled(void) { return arch_tickless_enabled(); }
 
 UINT16 k_architecture(void) { return ARCH_RIEF_MACHINE; }
+
+const k_arch_desc *k_arch_current(void) { return k_arch_find_by_id(ARCH_RIEF_MACHINE); }

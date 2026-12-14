@@ -21,7 +21,8 @@ static k_heap_info heap_stats;
 static BOOLEAN occupied(arena *a, UINT32 u) { return (a->used[u / 64] >> (u % 64)) & 1; }
 void *k_heap_alloc(UINT64 bytes, UINT32 alignment)
 {
-    if (!bytes || bytes > 64ULL * 1024 * 1024 || !power2(alignment) || alignment > 0x200000)
+    if (!bytes || !power2(alignment) || alignment > 0x200000 ||
+        bytes > (PMM_MAX_PAGES * 4096ULL) - alignment - 4103)
         return NULL;
     if (alignment < 16)
         alignment = 16;
