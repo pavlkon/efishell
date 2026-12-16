@@ -407,7 +407,7 @@ void k_sleep(UINT64 ms)
         ms = 86400000ULL;
     UINT64 ticks = (ms * timer_hz + 999) / 1000;
     UINT64 f = k_spin_lock(&sched_lock);
-    t->wake = k_ticks() + ticks;
+    t->wake = k_ticks() + ticks + 1;
     t->state = K_TASK_SLEEPING;
     k_spin_unlock(&sched_lock, f);
     k_yield();

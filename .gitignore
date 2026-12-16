@@ -37,3 +37,4 @@ errors.txt
 *.old.h
 *.old.S
 correct.sh
+kernel-src/test.cpp
